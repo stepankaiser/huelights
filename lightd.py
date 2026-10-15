@@ -1,4 +1,4 @@
-"""HueLights daemon: office schedule + call colours for a Hue Bluetooth light.
+"""HueLights daemon: office schedule + call colours for your lights.
 
 Every few seconds it decides what the light should look like:
   1. On a call (any mic or camera in use)  -> brand colour of the company you're meeting
@@ -6,7 +6,8 @@ Every few seconds it decides what the light should look like:
   2. A meeting with an external company starts in a couple of minutes -> dim preview of its colour.
   3. Otherwise, on office days -> the time-of-day schedule from config.json.
 It only writes to the light when that decision changes, so manual tweaks survive until the
-next transition. Runs inside HueLights.app (see install.sh); status goes to status.json.
+next transition. Lights are configured in config.json (see lights.py for the backends).
+Runs inside HueLights.app (see install.sh); status goes to status.json.
 """
 import asyncio
 import collections
@@ -21,6 +22,7 @@ import time
 
 import brand
 import hue
+import lights as light_backends
 
 HERE = pathlib.Path(__file__).resolve().parent
 CONFIG = HERE / "config.json"
@@ -181,12 +183,12 @@ def load_config():
     return json.loads(CONFIG.read_text())
 
 
-async def find_light():
-    """Scan once on first start; the address is remembered in hue_light.json."""
-    while not hue.CONFIG.exists():
-        log.info("no light saved yet, scanning for a Hue Bluetooth light...")
+async def find_hue_light(lights):
+    """If a Hue Bluetooth light has no address yet, scan once; it's remembered in hue_light.json."""
+    while any(getattr(light, "needs_scan", False) for light in lights):
+        log.info("no Hue light saved yet, scanning for one...")
         await hue.scan()
-        if not hue.CONFIG.exists():
+        if any(getattr(light, "needs_scan", False) for light in lights):
             await asyncio.sleep(30)
 
 
@@ -201,7 +203,7 @@ def log_calendar_overview(calendar, cfg):
     log.info("meetings in the next 7 days: %d, by company: %s", len(week), dict(companies))
 
 
-def write_status(now, in_call, reason, target, applied, events, cfg):
+def write_status(now, in_call, reason, target, states, events, cfg):
     upcoming = [
         {"start": e["start"].strftime("%a %H:%M"),
          "company": company_domain(e["emails"], cfg["my_domains"]) or ("internal" if e["emails"] else "-")}
@@ -209,18 +211,49 @@ def write_status(now, in_call, reason, target, applied, events, cfg):
     ][:8]
     STATUS.write_text(json.dumps({
         "time": now.isoformat(timespec="seconds"), "in_call": in_call, "reason": reason,
-        "target": target, "applied": applied, "upcoming": upcoming,
+        "target": target, "lights": {s.light.name: s.applied for s in states},
+        "upcoming": upcoming,
     }, indent=2))
+
+
+class LightState:
+    """Pushes targets to one light, remembering what it last applied and backing off on errors."""
+
+    def __init__(self, light):
+        self.light = light
+        self.applied = None
+        self.retry_at = 0.0
+
+    async def update(self, target, reason, turn_off_after):
+        if target == self.applied or time.time() < self.retry_at:
+            return
+        # leaving the managed window (after office, call ended at night) -> optionally switch off
+        send = target if target is not None else ({"on": False} if turn_off_after else None)
+        try:
+            if send is not None:
+                await self.light.apply(send)
+                log.info("%s: applied %s (%s)", self.light.name, send, reason)
+            self.applied = target
+        except Exception as e:
+            log.warning("%s: could not reach light (%s); retrying in %ss", self.light.name, e, RETRY_SECONDS)
+            self.retry_at = time.time() + RETRY_SECONDS
+
+
+def build_lights(cfg):
+    states = [LightState(light) for light in light_backends.from_config(cfg)]
+    log.info("lights: %s", [s.light.name for s in states])
+    return states
 
 
 async def run():
     cfg = load_config()
-    await find_light()
+    states = build_lights(cfg)
+    await find_hue_light([s.light for s in states])
     calendar = await asyncio.to_thread(Calendar)
     await asyncio.to_thread(log_calendar_overview, calendar, cfg)
 
     events, last_calendar = [], 0.0
-    last_active, applied, retry_at = 0.0, None, 0.0
+    last_active = 0.0
 
     def colour_for(domain):
         return brand.brand_colour(domain, cfg.get("brand_overrides"))
@@ -228,7 +261,9 @@ async def run():
     while True:
         now = dt.datetime.now()
         if time.time() - last_calendar > CALENDAR_REFRESH_SECONDS:
-            cfg = load_config()
+            previous, cfg = cfg, load_config()
+            if cfg.get("lights") != previous.get("lights"):
+                states = build_lights(cfg)
             try:
                 events = await asyncio.to_thread(calendar.events, now - dt.timedelta(hours=6), now + dt.timedelta(hours=12))
                 for e in events:  # warm the brand cache before calls start
@@ -244,19 +279,8 @@ async def run():
         in_call = bool(last_active) and time.time() - last_active < cfg["call"]["end_grace_seconds"]
 
         target, reason = await asyncio.to_thread(decide, now, in_call, events, cfg, colour_for)
-        write_status(now, in_call, reason, target, applied, events, cfg)
-
-        if target != applied and time.time() >= retry_at:
-            # leaving the managed window (after office, call ended at night) -> optionally switch off
-            send = target if target is not None else ({"on": False} if cfg.get("turn_off_after_office") else None)
-            try:
-                if send is not None:
-                    await hue.apply(send)
-                    log.info("applied %s (%s)", send, reason)
-                applied = target
-            except Exception as e:
-                log.warning("could not reach light (%s); retrying in %ss", e, RETRY_SECONDS)
-                retry_at = time.time() + RETRY_SECONDS
+        await asyncio.gather(*(s.update(target, reason, cfg.get("turn_off_after_office")) for s in states))
+        write_status(now, in_call, reason, target, states, events, cfg)
 
         await asyncio.sleep(POLL_SECONDS)
 

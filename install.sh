@@ -21,8 +21,9 @@ fi
 mkdir -p "$SUPPORT" "$APP/Contents/MacOS" "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
 
 # code + helpers (your config.json and saved light are kept on reinstall)
-cp "$SRC/lightd.py" "$SRC/hue.py" "$SRC/brand.py" "$SUPPORT/"
+cp "$SRC/lightd.py" "$SRC/lights.py" "$SRC/hue.py" "$SRC/brand.py" "$SUPPORT/"
 [[ -f "$SUPPORT/config.json" ]] || cp "$SRC/config.example.json" "$SUPPORT/config.json"
+chmod 600 "$SUPPORT/config.json"  # may hold a Home Assistant token
 clang -O2 -o "$SUPPORT/callstate" "$SRC/native/callstate.c" -framework CoreAudio -framework CoreMediaIO -framework CoreFoundation
 clang -O2 -o "$APP/Contents/MacOS/HueLights" "$SRC/native/launcher.c"
 

@@ -1,6 +1,10 @@
 {
   "my_domains": ["yourcompany.com"],
 
+  "lights": [
+    {"type": "hue-ble"}
+  ],
+
   "brand_overrides": {
     "coca-cola.com": "#f40009",
     "google.com": "#4285f4",

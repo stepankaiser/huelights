@@ -2,14 +2,14 @@
 
 **Your Hue light shows who you're on a call with.**
 
-HueLights is a tiny macOS background app that drives a Philips Hue **Bluetooth** light (no Hue Bridge, no cloud). When you join a call, it looks at the meeting in your calendar, works out which company you're talking to from the attendees' email domains, and turns the light behind you into that company's brand colour. The rest of the day it follows an office lighting schedule.
+HueLights is a tiny macOS background app that drives a Philips Hue **Bluetooth** light directly (no Hue Bridge, no cloud). Through [Home Assistant](#other-lights-via-home-assistant) it can also drive almost any other smart light. When you join a call, it looks at the meeting in your calendar, works out which company you're talking to from the attendees' email domains, and turns the light behind you into that company's brand colour. The rest of the day it follows an office lighting schedule.
 
 ```mermaid
 flowchart LR
     A[Mic or camera in use?] -->|yes| B[Current calendar event]
     B --> C[Attendee domains<br/>minus your own, gmail, rooms]
     C --> D[Brand colour<br/>override, website, logo]
-    D --> L((Hue light<br/>over Bluetooth))
+    D --> L((Your lights<br/>Hue Bluetooth,<br/>Home Assistant))
     A -->|no| E{External meeting<br/>in 2 minutes?}
     E -->|yes| F[Dim preview of<br/>their colour] --> L
     E -->|no| G[Office schedule<br/>time of day + weekday accents] --> L
@@ -29,7 +29,7 @@ It only writes to the light when its decision changes, so if you adjust the ligh
 ## Requirements
 
 - macOS 14 or newer (tested on Apple Silicon)
-- A Philips Hue light with Bluetooth (tested with a Hue Play). No bridge needed.
+- A Philips Hue light with Bluetooth (tested with a Hue Play; no bridge needed), and/or lights in Home Assistant
 - Your calendar in the macOS Calendar app. For Google Calendar, add the account in System Settings → Internet Accounts.
 - Xcode Command Line Tools (`xcode-select --install`) and Python 3.11+
 
@@ -55,6 +55,7 @@ See [`config.example.json`](config.example.json).
 
 | Key | Meaning |
 |---|---|
+| `lights` | Which lights to drive; see below. Without it, the saved Hue Bluetooth light is used. |
 | `my_domains` | Your own email domains. Meetings with only these count as internal and get your own colour. |
 | `brand_overrides` | Exact colours for companies where the automatic guess isn't right, e.g. `"coca-cola.com": "#f40009"` |
 | `call.brightness` | Brightness during calls, in % |
@@ -67,9 +68,33 @@ See [`config.example.json`](config.example.json).
 | `day_accents` | Extra slots for specific weekdays, e.g. an amber Friday afternoon. An accent wins over a schedule slot at the same time. |
 | `turn_off_after_office` | Switch the light off when the schedule ends |
 
+## Other lights via Home Assistant
+
+HueLights doesn't ship drivers for individual brands. Instead it can hand the colour to [Home Assistant](https://www.home-assistant.io/), which already controls Zigbee bulbs (IKEA TRÅDFRI through Zigbee2MQTT or ZHA), WiZ, Govee, LIFX, Yeelight, Hue with a bridge and many more.
+
+1. In Home Assistant, open your profile → Security → **Long-lived access tokens** and create a token.
+2. Find the entity IDs of the lights (Settings → Devices & services → Entities), e.g. `light.desk`.
+3. Add them to `lights` in `config.json`. Mix and match as you like:
+
+```json
+"lights": [
+  {"type": "hue-ble"},
+  {"type": "home-assistant",
+   "url": "http://homeassistant.local:8123",
+   "token": "<long-lived access token>",
+   "entities": ["light.desk", "light.shelf"]}
+]
+```
+
+Every light gets the same state. Each backend keeps its own retries, so one offline light doesn't hold up the others. The token stays in your local config (the installer makes it readable only by you), so never commit `config.json`.
+
+### Adding a backend
+
+A backend is a small class in [`lights.py`](lights.py) with a `name` and an `async apply(target)` method. `target` has any of `on`, `bri` (0–100), `ct` (kelvin) and `color` (`#rrggbb`). Register it in `BACKENDS` and it becomes usable as `{"type": "your-type", ...}`. PRs welcome, ideally with a test like those in [`tests/test_lights.py`](tests/test_lights.py).
+
 ## How it works
 
-- **Light control:** [`hue.py`](hue.py) talks to the light's Bluetooth service directly, writing power, brightness, colour temperature and CIE xy colour. You can also use it on its own from Terminal: `python hue.py color '#ff6600'`.
+- **Light control:** [`lights.py`](lights.py) holds the backends. [`hue.py`](hue.py) talks to a Hue light's Bluetooth service directly, writing power, brightness, colour temperature and CIE xy colour. You can also use it on its own from Terminal: `python hue.py color '#ff6600'`.
 - **Call detection:** [`native/callstate.c`](native/callstate.c) asks CoreAudio and CoreMediaIO whether any microphone or camera is in use by any app. These are the same flags behind the orange and green dots in the menu bar. It works with Meet, Zoom, Teams, Slack and anything else, and needs no microphone or camera permission.
 - **Calendar:** [`lightd.py`](lightd.py) reads events through EventKit. It skips meetings you declined, plus free-mail addresses, meeting rooms and your own domains, then picks the most common remaining company domain.
 - **Brand colours:** [`brand.py`](brand.py) checks your overrides first. Then it reads the company website's `theme-color` and web manifest, and finally takes the dominant vivid colour of the logo or favicon. If all of that fails, the company gets a stable colour derived from its name. Results are cached.
@@ -80,6 +105,15 @@ See [`config.example.json`](config.example.json).
 - Your calendar never leaves the Mac. Only **company domains** are used outside it.
 - To guess a colour, HueLights fetches that company's public homepage and logo, plus Google's favicon service. This happens once per domain, and the result is cached.
 - If you'd rather not send those requests, put every company you care about in `brand_overrides`.
+
+## Development
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt pytest
+.venv/bin/python -m pytest tests
+```
+
+The tests cover the decision logic (schedule, calls, previews, company detection) and the light backends, including Home Assistant against a fake local server. They need no light, calendar or permissions.
 
 ## Troubleshooting
 
