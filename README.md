@@ -57,9 +57,10 @@ See [`config.example.json`](config.example.json).
 |---|---|
 | `lights` | Which lights to drive; see below. Without it, the saved Hue Bluetooth light is used. |
 | `my_domains` | Your own email domains. Meetings with only these count as internal and get your own colour. |
-| `brand_overrides` | Exact colours for companies where the automatic guess isn't right, e.g. `"coca-cola.com": "#f40009"` |
+| `brand_overrides` | Exact colours where the automatic guess isn't right, e.g. `"coca-cola.com": "#f40009"`. Patterns work too (`"amazon.*"`, `"*.aws"`). Use `"unknown"` for brands without a signature colour. |
 | `call.brightness` | Brightness during calls, in % |
 | `call.no_calendar_colour` | Colour for calls that don't match a calendar event |
+| `call.unknown_brand_colour` | Colour for companies whose brand colour can't be determined (defaults to `no_calendar_colour`) |
 | `call.end_grace_seconds` | How long the mic or camera must be idle before the call counts as over (covers short drops) |
 | `call.event_match_minutes` | How early or late around a meeting a call still counts as that meeting |
 | `call.preview_minutes`, `call.preview_brightness` | The dim preview before an external meeting. Set `preview_minutes` to `0` to disable it. |
@@ -97,7 +98,9 @@ A backend is a small class in [`lights.py`](lights.py) with a `name` and an `asy
 - **Light control:** [`lights.py`](lights.py) holds the backends. [`hue.py`](hue.py) talks to a Hue light's Bluetooth service directly, writing power, brightness, colour temperature and CIE xy colour. You can also use it on its own from Terminal: `python hue.py color '#ff6600'`.
 - **Call detection:** [`native/callstate.c`](native/callstate.c) asks CoreAudio and CoreMediaIO whether any microphone or camera is in use by any app. These are the same flags behind the orange and green dots in the menu bar. It works with Meet, Zoom, Teams, Slack and anything else, and needs no microphone or camera permission.
 - **Calendar:** [`lightd.py`](lightd.py) reads events through EventKit. It skips meetings you declined, plus free-mail addresses, meeting rooms and your own domains, then picks the most common remaining company domain.
-- **Brand colours:** [`brand.py`](brand.py) checks your overrides first. Then it reads the company website's `theme-color` and web manifest, and finally takes the dominant vivid colour of the logo or favicon. If all of that fails, the company gets a stable colour derived from its name. Results are cached.
+- **Brand colours:** [`brand.py`](brand.py) checks your overrides first. Then it tries, in order: the website's `theme-color` and web manifest, the site's own logo (inline SVG or logo image in the header, not partner logos further down), CSS brand variables, and favicons. Results are cached.
+  - It's a heuristic. On real meeting data it gets roughly 7 in 10 companies right. It fails mostly on monochrome brands (black or white logos), which have no colour to find. In those cases it says "unknown" and the light uses the neutral `unknown_brand_colour` rather than inventing one. Sites that can't be reached are retried a day later.
+  - `status.json` lists today's upcoming meetings with the colour each company will get and where that colour came from, so you can fix wrong ones in `brand_overrides` before the call. To redo a lookup, run `python brand.py --refresh example.com`.
 - **Why a `.app`?** macOS only lets an app use Bluetooth or Calendar if the app declares why it needs them. A bare Python process gets killed when it tries. [`install.sh`](install.sh) builds a minimal `HueLights.app` whose launcher ([`native/launcher.c`](native/launcher.c)) starts the Python daemon as a child process, so macOS treats the daemon's access as the app's. A LaunchAgent keeps it running from login.
 
 ## Privacy
@@ -118,7 +121,7 @@ The tests cover the decision logic (schedule, calls, previews, company detection
 ## Troubleshooting
 
 - **"Insufficient Encryption" or the light doesn't respond:** the Mac isn't paired with the light yet. Make the light visible in the Hue app again (step 1), then restart HueLights: `launchctl kickstart -k gui/$UID/local.huelights`.
-- **Light changes fail while the Hue app is open on your phone:** the light accepts only one connection at a time. HueLights retries every 20 seconds.
+- **Light changes fail while the Hue app is open on your phone, or while you're away from the light:** the light accepts only one connection at a time and Bluetooth has a short range. HueLights retries with growing pauses (20 s up to 5 min) and logs this once, not on every attempt. A new decision, such as a call starting, is always tried immediately.
 - **Every call is purple:** the calendar isn't connected, or the call doesn't overlap a meeting. The log shows which calendars and how many meetings HueLights sees at startup.
 - **A Python crash report mentioning `NSBluetoothAlwaysUsageDescription`:** something ran the Bluetooth code outside `HueLights.app` or Terminal. Run `hue.py` from Terminal.app.
 

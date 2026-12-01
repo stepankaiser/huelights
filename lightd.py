@@ -38,7 +38,8 @@ FREE_MAIL = {
 }
 POLL_SECONDS = 3
 CALENDAR_REFRESH_SECONDS = 120
-RETRY_SECONDS = 20
+RETRY_SECONDS = 20       # first retry after a light can't be reached ...
+MAX_RETRY_SECONDS = 300  # ... doubling up to this while it stays unreachable
 
 log = logging.getLogger("huelights")
 
@@ -86,13 +87,15 @@ class Calendar:
         for ev in self.store.eventsMatchingPredicate_(predicate) or []:
             if ev.isAllDay():
                 continue
+            # only other people count: a block with just you (focus time, reminders) is not a meeting
             emails, declined = [], False
             for person in list(ev.attendees() or []) + ([ev.organizer()] if ev.organizer() else []):
+                if person.isCurrentUser():
+                    declined = declined or person.participantStatus() == self.EventKit.EKParticipantStatusDeclined
+                    continue
                 url = str(person.URL().absoluteString()) if person.URL() else ""
                 if url.lower().startswith("mailto:"):
                     emails.append(url[7:].lower())
-                if person.isCurrentUser() and person.participantStatus() == self.EventKit.EKParticipantStatusDeclined:
-                    declined = True
             if declined:
                 continue
             found.append({
@@ -146,6 +149,11 @@ def schedule_target(now, cfg):
     return dict(active[-1][1]), f"schedule {active[-1][0]} ({day})"
 
 
+def colour_or_unknown(domain, colour_for, call):
+    """Brand colour, or a neutral colour when the brand couldn't be determined (never a random one)."""
+    return colour_for(domain) or call.get("unknown_brand_colour") or call["no_calendar_colour"]
+
+
 def decide(now, in_call, events, cfg, colour_for):
     """Return (target, reason). target None means 'leave the light alone / switch off after office'."""
     call = cfg["call"]
@@ -155,27 +163,36 @@ def decide(now, in_call, events, cfg, colour_for):
         if not event:
             return {"color": call["no_calendar_colour"], "bri": call["brightness"]}, "call (no calendar event)"
         domain = company_domain(event["emails"], my_domains) or my_domains[0]
-        return {"color": colour_for(domain), "bri": call["brightness"]}, f"call: {event['title']} -> {domain}"
+        return {"color": colour_or_unknown(domain, colour_for, call), "bri": call["brightness"]}, f"call: {event['title']} -> {domain}"
 
     soon = now + dt.timedelta(minutes=call["preview_minutes"])
     upcoming = [e for e in events if now < e["start"] <= soon and company_domain(e["emails"], my_domains)]
     if upcoming:
         event = min(upcoming, key=lambda e: e["start"])
         domain = company_domain(event["emails"], my_domains)
-        return {"color": colour_for(domain), "bri": call["preview_brightness"]}, f"preview: {event['title']} -> {domain}"
+        return {"color": colour_or_unknown(domain, colour_for, call), "bri": call["preview_brightness"]}, f"preview: {event['title']} -> {domain}"
 
     return schedule_target(now, cfg)
 
 
 # ---------------------------------------------------------------- daemon
 
+_callstate_failing = False
+
+
 def read_callstate():
+    global _callstate_failing
     try:
         out = subprocess.run([str(CALLSTATE)], capture_output=True, text=True, timeout=5).stdout
         state = json.loads(out)
+        if _callstate_failing:
+            log.info("callstate works again")
+        _callstate_failing = False
         return bool(state["mic"] or state["cam"])
     except Exception as e:
-        log.warning("callstate failed: %s", e)
+        if not _callstate_failing:  # usually around sleep/wake; one line per streak is enough
+            log.warning("callstate failed: %s", e)
+        _callstate_failing = True
         return False
 
 
@@ -204,11 +221,12 @@ def log_calendar_overview(calendar, cfg):
 
 
 def write_status(now, in_call, reason, target, states, events, cfg):
-    upcoming = [
-        {"start": e["start"].strftime("%a %H:%M"),
-         "company": company_domain(e["emails"], cfg["my_domains"]) or ("internal" if e["emails"] else "-")}
-        for e in events if e["end"] > now
-    ][:8]
+    upcoming = []
+    for e in [e for e in events if e["end"] > now and e["emails"]][:8]:
+        domain = company_domain(e["emails"], cfg["my_domains"])
+        colour, source = brand.peek(domain or cfg["my_domains"][0], cfg.get("brand_overrides"))
+        upcoming.append({"start": e["start"].strftime("%a %H:%M"), "company": domain or "internal",
+                         "colour": colour, "colour_source": source})
     STATUS.write_text(json.dumps({
         "time": now.isoformat(timespec="seconds"), "in_call": in_call, "reason": reason,
         "target": target, "lights": {s.light.name: s.applied for s in states},
@@ -222,21 +240,33 @@ class LightState:
     def __init__(self, light):
         self.light = light
         self.applied = None
+        self.attempted = None
         self.retry_at = 0.0
+        self.failures = 0
 
     async def update(self, target, reason, turn_off_after):
-        if target == self.applied or time.time() < self.retry_at:
+        if target == self.applied:
             return
+        # a new decision (e.g. a call just started) is tried right away, even while backing off
+        if target == self.attempted and time.time() < self.retry_at:
+            return
+        self.attempted = target
         # leaving the managed window (after office, call ended at night) -> optionally switch off
         send = target if target is not None else ({"on": False} if turn_off_after else None)
         try:
             if send is not None:
                 await self.light.apply(send)
                 log.info("%s: applied %s (%s)", self.light.name, send, reason)
-            self.applied = target
+            if self.failures:
+                log.info("%s: reachable again after %d failed attempts", self.light.name, self.failures)
+            self.applied, self.failures = target, 0
         except Exception as e:
-            log.warning("%s: could not reach light (%s); retrying in %ss", self.light.name, e, RETRY_SECONDS)
-            self.retry_at = time.time() + RETRY_SECONDS
+            delay = min(MAX_RETRY_SECONDS, RETRY_SECONDS * 2 ** self.failures)
+            if self.failures == 0:
+                log.warning("%s: could not reach light (%s); retrying with back-off up to %ss",
+                            self.light.name, e, MAX_RETRY_SECONDS)
+            self.failures += 1
+            self.retry_at = time.time() + delay
 
 
 def build_lights(cfg):

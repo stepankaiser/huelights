@@ -8,12 +8,14 @@
   "brand_overrides": {
     "coca-cola.com": "#f40009",
     "google.com": "#4285f4",
-    "amazon.com": "#ff9900"
+    "amazon.*": "#ff9900",
+    "*.aws": "#ff9900"
   },
 
   "call": {
     "brightness": 80,
     "no_calendar_colour": "#8a5cff",
+    "unknown_brand_colour": "#8a5cff",
     "end_grace_seconds": 30,
     "event_match_minutes": 10,
     "preview_minutes": 2,

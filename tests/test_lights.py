@@ -86,3 +86,15 @@ def test_offline_light_backs_off_without_blocking_others():
     asyncio.run(tick())
     assert good.applied == {"ct": 3000}
     assert bad.applied is None and bad.retry_at > 0
+
+
+def test_backoff_grows_but_a_new_decision_is_tried_immediately():
+    light = FakeLight(fail=True)
+    state = lightd.LightState(light)
+    asyncio.run(state.update({"ct": 3000}, "t", True))
+    first_retry = state.retry_at
+    asyncio.run(state.update({"ct": 3000}, "t", True))  # still backing off: no new attempt
+    assert state.failures == 1 and state.retry_at == first_retry
+    light.fail = False
+    asyncio.run(state.update({"color": "#ff0000"}, "call", True))  # call started: try now
+    assert light.sent == [{"color": "#ff0000"}] and state.failures == 0

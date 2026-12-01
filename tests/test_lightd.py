@@ -85,3 +85,33 @@ def test_hex_helpers():
     assert brand.parse_hex("#F00") == "#ff0000"
     assert brand.parse_hex("rgb(255, 0, 0)") == "#ff0000"
     assert brand.vivid("#1ed760") and not brand.vivid("#ffffff") and not brand.vivid("#111111")
+
+
+def test_unknown_brand_gets_neutral_colour_not_a_random_one(cfg):
+    target, _ = lightd.decide(D("2026-10-15T10:20"), True, EVENTS, cfg, lambda domain: None)
+    assert target == {"color": cfg["call"]["unknown_brand_colour"], "bri": 80}
+
+
+def test_override_patterns():
+    overrides = {"amazon.*": "#ff9900", "*.aws": "#ff9900", "acme.com": "#123456"}
+    assert brand.override_for("amazon.co.uk", overrides) == "#ff9900"
+    assert brand.override_for("chime.aws", overrides) == "#ff9900"
+    assert brand.override_for("acme.com", overrides) == "#123456"
+    assert brand.override_for("other.com", overrides) is None
+
+
+def test_failed_lookups_are_retried_later_not_guessed(tmp_path, monkeypatch):
+    monkeypatch.setattr(brand, "CACHE", tmp_path / "cache.json")
+    calls = []
+    monkeypatch.setattr(brand, "from_website", lambda d: calls.append(d) or (None, "not-found"))
+    assert brand.lookup("mono.com") == (None, "not-found")
+    assert brand.lookup("mono.com") == (None, "not-found")  # cached, no second fetch
+    assert calls == ["mono.com"]
+    assert brand.peek("mono.com") == (None, "not-found")
+
+
+def test_override_can_mark_a_monochrome_brand(tmp_path, monkeypatch):
+    monkeypatch.setattr(brand, "CACHE", tmp_path / "cache.json")
+    monkeypatch.setattr(brand, "from_website", lambda d: ("#a25337", "logo-image"))
+    assert brand.lookup("mono.co.uk", {"mono.co.uk": "unknown"}) == (None, "override")
+    assert brand.peek("mono.co.uk", {"mono.co.uk": "unknown"}) == (None, "override")
